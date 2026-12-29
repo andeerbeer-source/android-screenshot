@@ -1,5 +1,6 @@
 package com.example.quickshot
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -71,7 +72,7 @@ class ScreenshotService : Service() {
             intent?.getParcelableExtra(EXTRA_RESULT_DATA)
         }
 
-        if (resultCode == -1 || data == null) {
+        if (resultCode != Activity.RESULT_OK || data == null) {
             showToast("Izin tangkap layar tidak diterima.")
             stopSelf()
             return START_NOT_STICKY
