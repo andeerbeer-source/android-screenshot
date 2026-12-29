@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -34,12 +35,13 @@ class ScreenshotService : Service() {
         private const val NOTIFICATION_ID = 1
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val handler = Handler(Looper.getMainLooper())
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var projectionCallbackRegistered = false
     private var finished = false
+    private var captureStarted = false
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -50,18 +52,18 @@ class ScreenshotService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createNotificationChannel()
+        val notification = buildNotification("Menyiapkan tangkapan layar...")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
 
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("QuickShot")
-            .setContentText("Screenshot akan diambil dalam 3 detik.")
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setOngoing(true)
-            .build()
-
-        startForeground(NOTIFICATION_ID, notification)
-
-        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, ActivityResultCode.INVALID)
-            ?: ActivityResultCode.INVALID
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
         val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
         } else {
@@ -69,33 +71,48 @@ class ScreenshotService : Service() {
             intent?.getParcelableExtra(EXTRA_RESULT_DATA)
         }
 
-        if (resultCode != ActivityResultCode.INVALID && data != null) {
+        if (resultCode == -1 || data == null) {
+            showToast("Izin tangkap layar tidak diterima.")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        try {
             val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
                 as MediaProjectionManager
-            try {
-                mediaProjection = manager.getMediaProjection(resultCode, data)
-                mediaProjection?.registerCallback(projectionCallback, mainHandler)
-                projectionCallbackRegistered = true
+            mediaProjection = manager.getMediaProjection(resultCode, data)
+            mediaProjection?.registerCallback(projectionCallback, handler)
+            projectionCallbackRegistered = true
 
-                mainHandler.postDelayed({ startCapture() }, 3000)
-            } catch (exception: Exception) {
-                showToast("Tidak dapat memulai tangkapan layar.")
-                cleanup()
-                stopSelf()
-            }
-        } else {
+            // Aplikasi diminimalkan oleh MainActivity agar pengguna dapat membuka layar tujuan.
+            // Service tetap aktif dan mengambil layar setelah hitung mundur selesai.
+            startCountdown(3)
+        } catch (e: Exception) {
+            showToast("Gagal memulai layanan tangkap layar: ${e.message ?: "kesalahan sistem"}")
+            cleanup()
             stopSelf()
         }
 
         return START_NOT_STICKY
     }
 
+    private fun startCountdown(seconds: Int) {
+        if (finished) return
+        if (seconds > 0) {
+            updateNotification("Screenshot diambil dalam $seconds detik. Buka layar yang ingin ditangkap.")
+            handler.postDelayed({ startCountdown(seconds - 1) }, 1000)
+        } else {
+            updateNotification("Mengambil screenshot...")
+            startCapture()
+        }
+    }
+
     private fun startCapture() {
-        if (finished || mediaProjection == null) return
+        if (finished || captureStarted || mediaProjection == null) return
+        captureStarted = true
 
         val metrics = DisplayMetrics()
         val windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-
         @Suppress("DEPRECATION")
         windowManager.defaultDisplay.getRealMetrics(metrics)
 
@@ -103,40 +120,38 @@ class ScreenshotService : Service() {
         val height = metrics.heightPixels
         val density = metrics.densityDpi
 
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        imageReader?.setOnImageAvailableListener({ reader ->
-            if (finished) return@setOnImageAvailableListener
-
-            val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-            try {
-                val plane = image.planes[0]
-                val buffer = plane.buffer
-                val pixelStride = plane.pixelStride
-                val rowStride = plane.rowStride
-                val rowPadding = rowStride - pixelStride * width
-
-                val fullBitmap = Bitmap.createBitmap(
-                    width + rowPadding / pixelStride,
-                    height,
-                    Bitmap.Config.ARGB_8888
-                )
-                fullBitmap.copyPixelsFromBuffer(buffer)
-
-                val croppedBitmap = Bitmap.createBitmap(fullBitmap, 0, 0, width, height)
-                fullBitmap.recycle()
-
-                saveBitmapToGallery(croppedBitmap)
-                croppedBitmap.recycle()
-            } catch (exception: Exception) {
-                showToast("Gagal memproses screenshot.")
-            } finally {
-                image.close()
-                cleanup()
-                stopSelf()
-            }
-        }, mainHandler)
-
         try {
+            imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+            imageReader?.setOnImageAvailableListener({ reader ->
+                if (finished) return@setOnImageAvailableListener
+                val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+
+                try {
+                    val plane = image.planes[0]
+                    val pixelStride = plane.pixelStride
+                    val rowStride = plane.rowStride
+                    val rowPadding = rowStride - pixelStride * width
+                    val bitmapWidth = width + rowPadding / pixelStride
+
+                    val fullBitmap = Bitmap.createBitmap(
+                        bitmapWidth, height, Bitmap.Config.ARGB_8888
+                    )
+                    fullBitmap.copyPixelsFromBuffer(plane.buffer)
+                    val croppedBitmap = Bitmap.createBitmap(fullBitmap, 0, 0, width, height)
+                    fullBitmap.recycle()
+
+                    val saved = saveBitmapToGallery(croppedBitmap)
+                    croppedBitmap.recycle()
+                    if (saved) showToast("Screenshot berhasil disimpan di Pictures/QuickShot.")
+                } catch (e: Exception) {
+                    showToast("Gagal memproses screenshot: ${e.message ?: "kesalahan"}")
+                } finally {
+                    image.close()
+                    cleanup()
+                    stopSelf()
+                }
+            }, handler)
+
             virtualDisplay = mediaProjection?.createVirtualDisplay(
                 "QuickShotDisplay",
                 width,
@@ -145,16 +160,25 @@ class ScreenshotService : Service() {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 imageReader?.surface,
                 null,
-                mainHandler
-            )
-        } catch (exception: Exception) {
-            showToast("Gagal menangkap layar.")
+                handler
+            ) ?: throw IllegalStateException("Virtual display tidak berhasil dibuat")
+
+            // Hindari service menggantung jika perangkat tidak mengirim frame ke ImageReader.
+            handler.postDelayed({
+                if (!finished) {
+                    showToast("Waktu tunggu screenshot habis. Silakan coba lagi.")
+                    cleanup()
+                    stopSelf()
+                }
+            }, 7000)
+        } catch (e: Exception) {
+            showToast("Gagal menangkap layar: ${e.message ?: "kesalahan sistem"}")
             cleanup()
             stopSelf()
         }
     }
 
-    private fun saveBitmapToGallery(bitmap: Bitmap) {
+    private fun saveBitmapToGallery(bitmap: Bitmap): Boolean {
         val filename = "QuickShot_${System.currentTimeMillis()}.png"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, filename)
@@ -167,30 +191,42 @@ class ScreenshotService : Service() {
         }
 
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        if (uri == null) {
-            showToast("Tidak dapat menyimpan screenshot.")
-            return
-        }
+            ?: return false
 
-        try {
+        return try {
             contentResolver.openOutputStream(uri)?.use { output ->
                 if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
-                    throw IllegalStateException("Gagal menulis gambar")
+                    throw IllegalStateException("Gagal menulis file gambar")
                 }
-            } ?: throw IllegalStateException("Tidak dapat membuka file")
+            } ?: throw IllegalStateException("Tidak dapat membuka file gambar")
 
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
             contentResolver.update(uri, values, null, null)
-            showToast("Screenshot tersimpan di Pictures/QuickShot.")
-        } catch (exception: Exception) {
+            true
+        } catch (e: Exception) {
             contentResolver.delete(uri, null, null)
-            showToast("Gagal menyimpan screenshot.")
+            false
         }
     }
 
+    private fun buildNotification(message: String): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("QuickShot")
+            .setContentText(message)
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
+    private fun updateNotification(message: String) {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(NOTIFICATION_ID, buildNotification(message))
+    }
+
     private fun showToast(message: String) {
-        mainHandler.post {
+        handler.post {
             Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
         }
     }
@@ -202,14 +238,14 @@ class ScreenshotService : Service() {
                 "QuickShot Service",
                 NotificationManager.IMPORTANCE_LOW
             )
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
 
     private fun cleanup() {
         if (finished) return
         finished = true
+        handler.removeCallbacksAndMessages(null)
 
         virtualDisplay?.release()
         virtualDisplay = null
@@ -221,17 +257,13 @@ class ScreenshotService : Service() {
         if (projectionCallbackRegistered) {
             try {
                 mediaProjection?.unregisterCallback(projectionCallback)
-            } catch (_: Exception) {
-                // Projection mungkin sudah dihentikan oleh sistem.
-            }
+            } catch (_: Exception) { }
             projectionCallbackRegistered = false
         }
 
         try {
             mediaProjection?.stop()
-        } catch (_: Exception) {
-            // Projection mungkin sudah dihentikan oleh sistem.
-        }
+        } catch (_: Exception) { }
         mediaProjection = null
     }
 
@@ -241,8 +273,4 @@ class ScreenshotService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-
-    private object ActivityResultCode {
-        const val INVALID = -1
-    }
 }
